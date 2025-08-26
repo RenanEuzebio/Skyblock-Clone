@@ -1,0 +1,653 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>Minecraft-ish — Skyblock (smooth lighting + AO fade on place)</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"/>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#87ceeb;font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial}
+  #hud{position:fixed;inset:0;pointer-events:none;color:#fff;text-shadow:0 2px 6px rgba(0,0,0,.6)}
+  #panel{position:absolute;left:16px;bottom:16px;background:rgba(0,0,0,.35);padding:10px 12px;border-radius:12px;line-height:1.3}
+  #hotbar{position:fixed;left:50%;bottom:54px;transform:translateX(-50%);display:flex;gap:8px;pointer-events:none}
+  .slot{position:relative;width:44px;height:44px;border-radius:10px;background:rgba(0,0,0,.35);border:2px solid rgba(255,255,255,.35);display:grid;place-items:center;min-width:44px;overflow:hidden}
+  .sel{border-color:#fff;box-shadow:0 0 0 2px rgba(255,255,255,.9) inset}
+  .sw{width:38px;height:38px;border-radius:6px;border:1px solid rgba(255,255,255,.6);background-size:cover;background-position:center center}
+  .empty{opacity:.25;border-style:dashed}
+  .cnt{position:absolute;right:6px;bottom:2px;font-size:12px;font-weight:700;text-shadow:0 1px 2px rgba(0,0,0,.7)}
+  #cross{position:fixed;left:50%;top:50%;width:18px;height:18px;transform:translate(-50%,-50%);pointer-events:none}
+  #cross:before,#cross:after{content:"";position:absolute;left:50%;top:50%;background:#fff;border-radius:1px;transform:translate(-50%,-50%)}
+  #cross:before{width:14px;height:2px} #cross:after{width:2px;height:14px}
+  #tip{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);padding:8px 12px;background:rgba(0,0,0,.42);color:#fff;border-radius:999px;font-size:14px;pointer-events:none;opacity:.9}
+  canvas{display:block}
+</style>
+</head>
+<body>
+  <div id="hud" aria-hidden="true">
+    <div id="panel">
+      <div><b>Minecraft-ish</b> — Skyblock</div>
+      <div>WASD move · Space jump · Shift sprint · Mouse look</div>
+      <div>Hold Left: mine (crack overlay) · Right: place (grow-out) · <b>1–0</b> select slot · FPS: <span id="fps">—</span></div>
+    </div>
+  </div>
+  <div id="hotbar" aria-hidden="true"></div>
+  <div id="cross" aria-hidden="true"></div>
+  <div id="tip">Click to play</div>
+
+<script type="module">
+import * as THREE from "https://unpkg.com/three@0.159.0/build/three.module.js";
+
+/* ===== settings ===== */
+const GRAV=28, JUMP=8;
+const RAD=0.35, HEIGHT=1.8, EYE=1.62, EPS=0.001, REACH=6, MIN_CLEAR=2;
+
+/* ===== blocks ===== */
+const AIR=0, GRASS=1, DIRT=2, STONE=3, LOG=4, LEAVES=5;
+
+/* Mining hardness (seconds by hand) */
+const HARD={ [AIR]:0, [GRASS]:0.35, [DIRT]:0.45, [STONE]:1.4, [LOG]:0.7, [LEAVES]:0.2 };
+
+/* ===== inventory (10 slots) ===== */
+const INV_SIZE=10, STACK_MAX=99;
+const inv=Array.from({length:INV_SIZE},()=>({id:AIR,count:0}));
+let sel=0;
+
+/* ===== textures & materials ===== */
+const loader=new THREE.TextureLoader();
+function loadTex(path){
+  const t=loader.load(path);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS=t.wrapT=THREE.RepeatWrapping;
+  t.magFilter=THREE.NearestFilter;
+  t.minFilter=THREE.NearestFilter;
+  return t;
+}
+const TEX={
+  dirt: loadTex('./textures/dirt.png'),
+  grass_side: loadTex('./textures/grass_block_side.png'),
+  grass_top: loadTex('./textures/grass_block_top.png'),
+  log: loadTex('./textures/oak_log.png'),
+  log_top: loadTex('./textures/oak_log_top.png'),
+  leaves: loadTex('./textures/oak_leaves.png'),
+};
+/* Destroy stage 0..9 */
+const DESTROY = Array.from({length:10}, (_,i)=> loadTex(`./textures/destroy_stage_${i}.png`));
+
+/* Materials with vertexColors enabled (textures * AO colors) */
+const MAT={
+  dirt: new THREE.MeshLambertMaterial({map:TEX.dirt, vertexColors:true}),
+  grass_side: new THREE.MeshLambertMaterial({map:TEX.grass_side, vertexColors:true}),
+  grass_top: new THREE.MeshLambertMaterial({map:TEX.grass_top, vertexColors:true}),
+  log: new THREE.MeshLambertMaterial({map:TEX.log, vertexColors:true}),
+  log_top: new THREE.MeshLambertMaterial({map:TEX.log_top, vertexColors:true}),
+  leaves: new THREE.MeshLambertMaterial({map:TEX.leaves, vertexColors:true, transparent:true, alphaTest:0.3}),
+};
+/* icons */
+const ICON={
+  [GRASS]:'./textures/grass_block_top.png',
+  [DIRT]:'./textures/dirt.png',
+  [LOG]:'./textures/oak_log.png',
+  [LEAVES]:'./textures/oak_leaves.png',
+  [STONE]:'./textures/dirt.png'
+};
+
+/* ===== ui ===== */
+const fpsEl=document.getElementById('fps'), tip=document.getElementById('tip');
+const hotbar=document.getElementById('hotbar');
+function drawHotbar(){
+  hotbar.innerHTML='';
+  for(let i=0;i<INV_SIZE;i++){
+    const slot=document.createElement('div'); slot.className='slot'+(i===sel?' sel':'');
+    const {id,count}=inv[i];
+    if(id!==AIR){
+      const sw=document.createElement('div'); sw.className='sw'; sw.style.backgroundImage=`url(${ICON[id]||ICON[DIRT]})`;
+      slot.appendChild(sw);
+      if(count>1){ const c=document.createElement('div'); c.className='cnt'; c.textContent=count; slot.appendChild(c); }
+    } else {
+      const e=document.createElement('div'); e.className='sw empty'; slot.appendChild(e);
+    }
+    hotbar.appendChild(slot);
+  }
+}
+drawHotbar();
+
+/* ===== three scene (color-faithful) ===== */
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.NoToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene=new THREE.Scene(); scene.background=new THREE.Color(0x87ceeb);
+const camera=new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.05, 500);
+camera.rotation.order='YXZ';
+
+/* Lighting: neutral Ambient + soft sun */
+scene.add(new THREE.AmbientLight(0xffffff, 0.95));
+const sun=new THREE.DirectionalLight(0xffffff, 0.25);
+sun.position.set(0.8,1,0.6).multiplyScalar(60);
+scene.add(sun);
+
+addEventListener('resize',()=>{ camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth,innerHeight); });
+
+/* Perfect-size face highlight with clearer fade */
+const faceOverlay = new THREE.Mesh(
+  new THREE.PlaneGeometry(1,1),
+  new THREE.MeshBasicMaterial({
+    color:0xffffff, transparent:true, opacity:0,
+    blending:THREE.AdditiveBlending, depthWrite:false, side:THREE.DoubleSide,
+    polygonOffset:true, polygonOffsetFactor:-1, polygonOffsetUnits:-1
+  })
+);
+faceOverlay.visible=false; scene.add(faceOverlay);
+/* Stronger, clearly-visible fade */
+const overlayFade={alpha:0,target:0,max:0.45, speedIn:6, speedOut:5}; // higher max & slower fade
+const Z_AXIS = new THREE.Vector3(0,0,1); const tmpQ = new THREE.Quaternion();
+
+/* Crack overlay cube (covers all faces) */
+const crackGeo = new THREE.BoxGeometry(1.002,1.002,1.002);
+const crackMat = new THREE.MeshBasicMaterial({
+  map: DESTROY[0], transparent:true, opacity:0.95, depthWrite:false,
+  polygonOffset:true, polygonOffsetFactor:-2, polygonOffsetUnits:-2, side:THREE.DoubleSide
+});
+const crackOverlay = new THREE.Mesh(crackGeo, crackMat); crackOverlay.visible=false; scene.add(crackOverlay);
+
+/* ===== world (textured, multi-material, smooth AO with ghost fade) ===== */
+const AO_TABLE=[1.00,0.86,0.73,0.60];         // 0..3 occluders -> brightness
+function faceTint(nx,ny,nz){                  // mild orientation tint
+  if(ny>0) return 1.00; if(ny<0) return 0.82; return 0.92;
+}
+
+class World{
+  constructor(){ this.blocks=new Map(); this.group=null; }
+  k(x,y,z){ return x+","+y+","+z; }
+  get(x,y,z){ return this.blocks.get(this.k(x,y,z)) ?? AIR; }
+  isSolid(x,y,z){ return this.get(x,y,z)!==AIR; }
+  set(x,y,z,id){ const k=this.k(x,y,z); if(id===AIR) this.blocks.delete(k); else this.blocks.set(k,id); this.rebuild(); }
+  add(x,y,z,id){ this.blocks.set(this.k(x,y,z),id); }
+
+  rebuild(ghosts=null){
+    if(this.group){ for(const m of this.group.children){ m.geometry.dispose(); } scene.remove(this.group); }
+    this.group=new THREE.Group();
+
+    const buckets={
+      dirt:{P:[],N:[],UV:[],C:[],I:[]},
+      grass_side:{P:[],N:[],UV:[],C:[],I:[]},
+      grass_top:{P:[],N:[],UV:[],C:[],I:[]},
+      log:{P:[],N:[],UV:[],C:[],I:[]},
+      log_top:{P:[],N:[],UV:[],C:[],I:[]},
+      leaves:{P:[],N:[],UV:[],C:[],I:[]},
+    };
+
+    const gGet=(x,y,z)=> (ghosts && ghosts.get(this.k(x,y,z))||0);
+    const isGhostOcc=(x,y,z)=> (gGet(x,y,z)>0);
+
+    const push=(B,key,ax,ay,az,nx,ny,nz,bx,by,bz)=>{
+      // integer basis for this face (u & v on the face plane)
+      let ux=0,uy=0,uz=0, vx=0,vy=0,vz=0;
+      if(nx!==0){        // ±X faces: u along Z, v along Y
+        ux=0;uy=0;uz=1;  vx=0;vy=1;vz=0;
+      } else if(ny!==0){ // ±Y faces: u along X, v along Z
+        ux=1;uy=0;uz=0;  vx=0;vy=0;vz=1;
+      } else {           // ±Z faces: u along X, v along Y
+        ux=1;uy=0;uz=0;  vx=0;vy=1;vz=0;
+      }
+      const p0=[ax,ay,az], p1=[ax+ux,ay+uy,az+uz], p2=[ax+ux+vx,ay+uy+vy,az+uz+vz], p3=[ax+vx,ay+vy,az+vz];
+      const cx=uy*vz-uz*vy, cy=uz*vx-ux*vz, cz=ux*vy-uy*vx;
+      const flip=(cx*nx+cy*ny+cz*nz)<=0;
+      const verts = flip?[p0,p3,p2,p1]:[p0,p1,p2,p3];
+      const uvs   = flip?[0,0, 0,1, 1,1, 1,0] : [0,0, 1,0, 1,1, 0,1];
+
+      // AO per vertex with ghost fade
+      const occ0=(x,y,z)=> this.isSolid(x,y,z)?1:0;
+      const occ1=(x,y,z)=> (this.isSolid(x,y,z) || isGhostOcc(x,y,z))?1:0;
+      function aoTable(a,b,c){ return AO_TABLE[ (a&&b)?3:(a+b+c) ]; }
+      function aoForVertex(su,sv){
+        const sx = bx+nx + (su? ux:-ux), sy = by+ny + (su? uy:-uy), sz = bz+nz + (su? uz:-uz);
+        const tx = bx+nx + (sv? vx:-vx), ty = by+ny + (sv? vy:-vy), tz = bz+nz + (sv? vz:-vz);
+        const cx = bx+nx + (su? ux:-ux) + (sv? vx:-vx);
+        const cy = by+ny + (su? uy:-uy) + (sv? vy:-vy);
+        const cz = bz+nz + (su? uz:-uz) + (sv? vz:-vz);
+        const a0=occ0(sx,sy,sz), b0=occ0(tx,ty,tz), c0=occ0(cx,cy,cz);
+        const a1=occ1(sx,sy,sz), b1=occ1(tx,ty,tz), c1=occ1(cx,cy,cz);
+        const ao0=aoTable(a0,b0,c0), ao1=aoTable(a1,b1,c1);
+        const gLocal=Math.max(gGet(sx,sy,sz), gGet(tx,ty,tz), gGet(cx,cy,cz));
+        return ao0*(1-gLocal)+ao1*gLocal;
+      }
+
+      const topTint = faceTint(nx,ny,nz);
+      const aoCanon=[aoForVertex(0,0), aoForVertex(1,0), aoForVertex(1,1), aoForVertex(0,1)].map(v=>v*topTint);
+      const ao = flip?[aoCanon[0],aoCanon[3],aoCanon[2],aoCanon[1]] : aoCanon;
+
+      const base = B.P.length/3;
+      for(let i=0;i<4;i++){
+        const p=verts[i];
+        B.P.push(p[0],p[1],p[2]);
+        B.N.push(nx,ny,nz);
+        const s=ao[i]; B.C.push(s,s,s);
+      }
+      B.UV.push(...uvs);
+      B.I.push(base,base+1,base+2, base,base+2,base+3);
+    };
+
+    for(const key of this.blocks.keys()){
+      const [x,y,z]=key.split(',').map(Number); const id=this.blocks.get(key);
+      const addFace=(nx,ny,nz,matKey)=>{
+        const sx=x+nx, sy=y+ny, sz=z+nz;
+        if(this.isSolid(sx,sy,sz)) return;                    // culling ignores ghosts
+        const ax=x+(nx>0?1:0), ay=y+(ny>0?1:0), az=z+(nz>0?1:0);
+        push(buckets[matKey],matKey,ax,ay,az,nx,ny,nz,x,y,z);
+      };
+      if(id===GRASS){
+        addFace(+1,0,0,'grass_side'); addFace(-1,0,0,'grass_side');
+        addFace(0,+1,0,'grass_top');  addFace(0,-1,0,'dirt');
+        addFace(0,0,+1,'grass_side'); addFace(0,0,-1,'grass_side');
+      } else if(id===DIRT){
+        addFace(+1,0,0,'dirt'); addFace(-1,0,0,'dirt');
+        addFace(0,+1,0,'dirt'); addFace(0,-1,0,'dirt');
+        addFace(0,0,+1,'dirt'); addFace(0,0,-1,'dirt');
+      } else if(id===LOG){
+        addFace(+1,0,0,'log'); addFace(-1,0,0,'log');
+        addFace(0,+1,0,'log_top'); addFace(0,-1,0,'log_top');
+        addFace(0,0,+1,'log'); addFace(0,0,-1,'log');
+      } else if(id===LEAVES){
+        addFace(+1,0,0,'leaves'); addFace(-1,0,0,'leaves');
+        addFace(0,+1,0,'leaves'); addFace(0,-1,0,'leaves');
+        addFace(0,0,+1,'leaves'); addFace(0,0,-1,'leaves');
+      } else if(id===STONE){
+        addFace(+1,0,0,'dirt'); addFace(-1,0,0,'dirt');   /* placeholder stone */
+        addFace(0,+1,0,'dirt'); addFace(0,-1,0,'dirt');
+        addFace(0,0,+1,'dirt'); addFace(0,0,-1,'dirt');
+      }
+    }
+
+    for(const [key,B] of Object.entries(buckets)){
+      if(B.I.length===0) continue;
+      const g=new THREE.BufferGeometry();
+      g.setAttribute('position',new THREE.Float32BufferAttribute(B.P,3));
+      g.setAttribute('normal',new THREE.Float32BufferAttribute(B.N,3));
+      g.setAttribute('uv',new THREE.Float32BufferAttribute(B.UV,2));
+      g.setAttribute('color',new THREE.Float32BufferAttribute(B.C,3));
+      g.setIndex(B.I);
+      const m=new THREE.Mesh(g, MAT[key]);
+      this.group.add(m);
+    }
+    scene.add(this.group);
+  }
+}
+const world=new World();
+
+/* Build skyblock + tree */
+function buildSkyblockWithTree(){
+  const baseY=16, baseX=0, baseZ=0;
+  const rectA={w:6, d:3}, rectB={w:3, d:3};
+  const layers=[DIRT,DIRT,GRASS];
+  for(let dz=0; dz<rectA.d; dz++) for(let dx=0; dx<rectA.w; dx++)
+    for(let ly=0; ly<3; ly++) world.add(baseX+dx, baseY+ly, baseZ+dz, layers[ly]);
+  for(let dz=rectA.d; dz<rectA.d+rectB.d; dz++) for(let dx=0; dx<rectB.w; dx++)
+    for(let ly=0; ly<3; ly++) world.add(baseX+dx, baseY+ly, baseZ+dz, layers[ly]);
+
+  const tx=baseX+4, tz=baseZ+1;
+  const trunkBaseY=baseY+3, trunkTopY=trunkBaseY+4; // 5 logs
+  for(let y=trunkBaseY; y<=trunkTopY; y++) world.add(tx,y,tz,LOG);
+  const leaf=(x,y,z)=>{ if(world.get(x,y,z)===AIR) world.add(x,y,z,LEAVES); };
+  for(let dx=-1; dx<=1; dx++) for(let dz=-1; dz<=1; dz++) leaf(tx+dx,trunkTopY,tz+dz);
+  for(const [dx,dz] of [[0,0],[1,0],[-1,0],[0,1],[0,-1]]){ leaf(tx+dx,trunkTopY+1,tz+dz); leaf(tx+dx,trunkTopY-1,tz+dz); }
+  world.rebuild();
+  return { x: baseX+2.5, y: baseY+3.01, z: baseZ+1.5 };
+}
+const SPAWN = buildSkyblockWithTree();
+
+/* ===== player & input ===== */
+const player={pos:new THREE.Vector3(SPAWN.x,SPAWN.y,SPAWN.z), vel:new THREE.Vector3(), yaw:0, pitch:0, grounded:false};
+camera.position.set(player.pos.x,player.pos.y+EYE,player.pos.z);
+
+const keys=Object.create(null);
+addEventListener('keydown',e=>{
+  keys[e.code]=true;
+  const map={Digit1:0,Digit2:1,Digit3:2,Digit4:3,Digit5:4,Digit6:5,Digit7:6,Digit8:7,Digit9:8,Digit0:9};
+  if(e.code in map){ sel=map[e.code]; drawHotbar(); }
+});
+addEventListener('keyup',e=>{ keys[e.code]=false; });
+
+const canvas=renderer.domElement, locked=()=>document.pointerLockElement===canvas;
+canvas.style.cursor='crosshair';
+canvas.addEventListener('click',()=>{ if(!locked()) canvas.requestPointerLock({unadjustedMovement:true}); });
+addEventListener('pointerlockchange',()=>{ tip.style.display=locked()?'none':'block'; });
+addEventListener('contextmenu',e=>{ if(locked()) e.preventDefault(); });
+addEventListener('mousemove',e=>{ if(!locked()) return; const s=0.0025; player.yaw-=e.movementX*s; player.pitch-=e.movementY*s; player.pitch=Math.max(-Math.PI/2+0.001,Math.min(Math.PI/2-0.001,player.pitch));});
+
+/* ===== raycast (voxel DDA) ===== */
+function ray(origin,dir,maxD){
+  let x=Math.floor(origin.x), y=Math.floor(origin.y), z=Math.floor(origin.z);
+  const sx=dir.x>0?1:-1, sy=dir.y>0?1:-1, sz=dir.z>0?1:-1;
+  const ix=dir.x!==0?1/dir.x:1e9, iy=dir.y!==0?1/dir.y:1e9, iz=dir.z!==0?1/dir.z:1e9;
+  let tx=((x+(dir.x>0?1:0))-origin.x)*ix, ty=((y+(dir.y>0?1:0))-origin.y)*iy, tz=((z+(dir.z>0?1:0))-origin.z)*iz;
+  const dx=Math.abs(ix), dy=Math.abs(iy), dz=Math.abs(iz);
+  let face=[0,0,0], dist=0;
+  for(let i=0;i<512;i++){
+    if(world.isSolid(x,y,z)) return {x,y,z,face,dist};
+    if(tx<ty){ if(tx<tz){ x+=sx; dist=tx; tx+=dx; face=[-sx,0,0]; } else { z+=sz; dist=tz; tz+=dz; face=[0,0,-sz]; } }
+    else     { if(ty<tz){ y+=sy; dist=ty; ty+=dy; face=[0,-sy,0]; } else { z+=sz; dist=tz; tz+=dz; face=[0,0,-sz]; } }
+    if(dist>maxD) break;
+  }
+  return null;
+}
+
+/* ===== inventory helpers ===== */
+function addToInv(id, n=1){
+  if(id===AIR) return false;
+  let left=n;
+  for(const s of inv){
+    if(s.id===id && s.count<STACK_MAX){
+      const take=Math.min(STACK_MAX-s.count,left);
+      s.count+=take; left-=take;
+      if(left===0){ drawHotbar(); return true; }
+    }
+  }
+  for(const s of inv){
+    if(s.id===AIR){
+      const take=Math.min(STACK_MAX,left);
+      s.id=id; s.count=take; left-=take;
+      if(left===0){ drawHotbar(); return true; }
+    }
+  }
+  drawHotbar();
+  return left===0;
+}
+function takeFromSel(){
+  const s=inv[sel];
+  if(s.id===AIR || s.count<=0) return 0;
+  s.count--; const id=s.id; if(s.count===0){ s.id=AIR; }
+  drawHotbar(); return id;
+}
+
+/* ===== oriented cube geometry WITH AO for the placement mesh ===== */
+function buildPlacementGeometryWithAO(bx,by,bz,id, ghostsMap){
+  const P=[],N=[],UV=[],I=[],C=[];
+  const groups=[];
+  const gGet=(x,y,z)=> (ghostsMap && ghostsMap.get(`${x},${y},${z}`))||0;
+  const isSolid=(x,y,z)=> world.isSolid(x,y,z);
+
+  function pushFace(ax,ay,az,nx,ny,nz){
+    // local coordinates centered on (0,0,0), faces at ±0.5 like the world
+    let ux=0,uy=0,uz=0, vx=0,vy=0,vz=0;
+    if(nx!==0){ ux=0;uy=0;uz=1;  vx=0;vy=1;vz=0; }
+    else if(ny!==0){ ux=1;uy=0;uz=0;  vx=0;vy=0;vz=1; }
+    else { ux=1;uy=0;uz=0;  vx=0;vy=1;vz=0; }
+    const p0=[ax,ay,az], p1=[ax+ux,ay+uy,az+uz], p2=[ax+ux+vx,ay+uy+vy,az+uz+vz], p3=[ax+vx,ay+vy,az+vz];
+    const cx=uy*vz-uz*vy, cy=uz*vx-ux*vz, cz=ux*vy-uy*vx;
+    const flip=(cx*nx+cy*ny+cz*nz)<=0;
+    const verts = flip?[p0,p3,p2,p1]:[p0,p1,p2,p3];
+    const uvs   = flip?[0,0, 0,1, 1,1, 1,0] : [0,0, 1,0, 1,1, 0,1];
+
+    // AO for this face at global block coords (bx,by,bz)
+    const occ0=(x,y,z)=> isSolid(x,y,z)?1:0;
+    const occ1=(x,y,z)=> (isSolid(x,y,z) || gGet(x,y,z)>0)?1:0;
+    function aoTable(a,b,c){ return AO_TABLE[(a&&b)?3:(a+b+c)]; }
+    function aoForVertex(su,sv){
+      const sx = bx+nx + (su? ux:-ux), sy = by+ny + (su? uy:-uy), sz = bz+nz + (su? uz:-uz);
+      const tx = bx+nx + (sv? vx:-vx), ty = by+ny + (sv? vy:-vy), tz = bz+nz + (sv? vz:-vz);
+      const cx = bx+nx + (su? ux:-ux) + (sv? vx:-vx);
+      const cy = by+ny + (su? uy:-uy) + (sv? vy:-vy);
+      const cz = bz+nz + (su? uz:-uz) + (sv? vz:-vz);
+      const a0=occ0(sx,sy,sz), b0=occ0(tx,ty,tz), c0=occ0(cx,cy,cz);
+      const a1=occ1(sx,sy,sz), b1=occ1(tx,ty,tz), c1=occ1(cx,cy,cz);
+      const ao0=aoTable(a0,b0,c0), ao1=aoTable(a1,b1,c1);
+      const gLocal=Math.max(gGet(sx,sy,sz), gGet(tx,ty,tz), gGet(cx,cy,cz));
+      return (ao0*(1-gLocal)+ao1*gLocal) * faceTint(nx,ny,nz);
+    }
+
+    const aoCanon=[aoForVertex(0,0), aoForVertex(1,0), aoForVertex(1,1), aoForVertex(0,1)];
+    const aov = flip?[aoCanon[0],aoCanon[3],aoCanon[2],aoCanon[1]] : aoCanon;
+
+    const base=P.length/3;
+    for(let i=0;i<4;i++){
+      const v=verts[i]; P.push(v[0],v[1],v[2]); N.push(nx,ny,nz);
+      const s=aov[i]; C.push(s,s,s);
+    }
+    UV.push(...uvs);
+    I.push(base,base+1,base+2, base,base+2,base+3);
+  }
+
+  // Face order and material groups match world order
+  let start;
+  start=I.length; pushFace(+0.5,-0.5,-0.5, +1,0,0); groups.push({start,count:6,mat:0}); // +X
+  start=I.length; pushFace(-0.5,-0.5,-0.5, -1,0,0); groups.push({start,count:6,mat:1}); // -X
+  start=I.length; pushFace(-0.5,+0.5,-0.5, 0,+1,0); groups.push({start,count:6,mat:2}); // +Y
+  start=I.length; pushFace(-0.5,-0.5,-0.5, 0,-1,0); groups.push({start,count:6,mat:3}); // -Y
+  start=I.length; pushFace(-0.5,-0.5,+0.5, 0,0,+1); groups.push({start,count:6,mat:4}); // +Z
+  start=I.length; pushFace(-0.5,-0.5,-0.5, 0,0,-1); groups.push({start,count:6,mat:5}); // -Z
+
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.Float32BufferAttribute(P,3));
+  g.setAttribute('normal',new THREE.Float32BufferAttribute(N,3));
+  g.setAttribute('uv',new THREE.Float32BufferAttribute(UV,2));
+  g.setAttribute('color',new THREE.Float32BufferAttribute(C,3));
+  g.setIndex(I);
+  for(const gr of groups) g.addGroup(gr.start, gr.count, gr.mat);
+  return g;
+}
+
+/* ===== placement: grow-out animation + AO ghost fade ===== */
+const placements=[];
+const aoGhosts=new Map(); // key -> weight 0..1
+const placeBusy=new Set(); // prevents rapid double-place on same coords
+
+function makeBlockMesh(id, bx,by,bz){
+  const g = buildPlacementGeometryWithAO(bx,by,bz,id, aoGhosts);
+  let mats;
+  if(id===GRASS) mats=[MAT.grass_side, MAT.grass_side, MAT.grass_top, MAT.dirt, MAT.grass_side, MAT.grass_side];
+  else if(id===DIRT) mats=[MAT.dirt, MAT.dirt, MAT.dirt, MAT.dirt, MAT.dirt, MAT.dirt];
+  else if(id===LOG) mats=[MAT.log, MAT.log, MAT.log_top, MAT.log_top, MAT.log, MAT.log];
+  else if(id===LEAVES) mats=[MAT.leaves, MAT.leaves, MAT.leaves, MAT.leaves, MAT.leaves, MAT.leaves];
+  else mats=[MAT.dirt,MAT.dirt,MAT.dirt,MAT.dirt,MAT.dirt,MAT.dirt];
+  return new THREE.Mesh(g, mats);
+}
+
+function queuePlaceAnim(px,py,pz,id,face){
+  const n=new THREE.Vector3(face[0],face[1],face[2]);
+  const axis = Math.abs(n.x)>0?'x':(Math.abs(n.y)>0?'y':'z');
+  const baseCenter=new THREE.Vector3(px+0.5,py+0.5,pz+0.5);
+  const mesh=makeBlockMesh(id, px,py,pz);
+  mesh.position.copy(baseCenter);
+  const s0=0.02;
+  mesh.scale.set(axis==='x'?s0:1, axis==='y'?s0:1, axis==='z'?s0:1);
+  scene.add(mesh);
+  const k = `${px},${py},${pz}`;
+  aoGhosts.set(k, 0);      // start at 0 occlusion; neighbors fade as it grows
+  placeBusy.add(k);        // lock this position so we can't double-place
+  placements.push({mesh,id,x:px,y:py,z:pz,n,axis,t:0,dur:0.16,baseCenter,key:k});
+}
+
+function updatePlacements(dt){
+  const easeOutCubic = u => 1 - Math.pow(1-u,3);
+  let any=false;
+  for(let i=placements.length-1;i>=0;i--){
+    const p=placements[i]; p.t+=dt;
+    const u=Math.min(1, p.t/p.dur);
+    const s = 0.02 + 0.98*easeOutCubic(u);
+    const pos = p.baseCenter.clone().addScaledVector(p.n, 0.5*s - 0.5);
+    p.mesh.position.copy(pos);
+    if(p.axis==='x') p.mesh.scale.set(s,1,1);
+    else if(p.axis==='y') p.mesh.scale.set(1,s,1);
+    else p.mesh.scale.set(1,1,s);
+
+    // dynamically update AO for neighbors via ghost map
+    aoGhosts.set(p.key, u);
+    any=true;
+
+    if(u>=1){
+      // finalize
+      scene.remove(p.mesh); p.mesh.geometry.dispose();
+      aoGhosts.delete(p.key);
+      placeBusy.delete(p.key);
+      world.set(p.x,p.y,p.z,p.id); // rebuild without ghosts
+      placements.splice(i,1);
+      any = placements.length>0;
+    }
+  }
+  if(any){ world.rebuild(aoGhosts); }
+}
+
+/* Helper: only allow interactions when highlight is actually active */
+function canInteractNow(){
+  return currentAim && placements.length===0 && faceOverlay.visible && overlayFade.alpha>0.01;
+}
+
+function tryPlace(hit){
+  if(!hit) return;
+  if(!canInteractNow()) return; // only where overlay reaches
+  const px=hit.x+hit.face[0], py=hit.y+hit.face[1], pz=hit.z+hit.face[2];
+  const k=`${px},${py},${pz}`;
+  if(world.isSolid(px,py,pz)) return;
+  if(placeBusy.has(k)) return; // prevent rapid double-place
+  const inside=(px+1>player.pos.x-RAD && px<player.pos.x+RAD && py+1>player.pos.y && py<player.pos.y+HEIGHT && pz+1>player.pos.z-RAD && pz<player.pos.z+RAD);
+  if(inside) return;
+  const id=takeFromSel(); if(!id) return;
+  queuePlaceAnim(px,py,pz,id,hit.face);
+}
+
+/* ===== mining with crack overlay ===== */
+let leftDown=false;
+let currentAim=null;
+let mining={target:null, prog:0, req:0, stage:-1};
+addEventListener('mousedown',e=>{
+  if(!locked()) return;
+  if(e.button===0){ if(canInteractNow()) leftDown=true; }     // only start mining if overlay is active
+  if(e.button===2){ if(canInteractNow()) tryPlace(currentAim); } // only place if overlay is active
+});
+addEventListener('mouseup',e=>{ if(e.button===0){ leftDown=false; resetMining(); } });
+function resetMining(){ mining.target=null; mining.prog=0; mining.req=0; mining.stage=-1; crackOverlay.visible=false; }
+function updateCracks(){
+  if(!mining.target) return;
+  const frac = Math.min(0.999, mining.prog / mining.req);
+  const stage = Math.min(9, Math.max(0, Math.floor(frac * 10)));
+  if(stage !== mining.stage){ mining.stage = stage; crackMat.map = DESTROY[stage]; crackMat.needsUpdate = true; }
+  crackOverlay.position.set(mining.target.x+0.5, mining.target.y+0.5, mining.target.z+0.5);
+  crackOverlay.visible = true;
+}
+
+/* ===== collision (overhang-safe; 2-block clearance) ===== */
+function twoClear(px,py,pz){
+  const minX=Math.floor(px-RAD), maxX=Math.floor(px+RAD), minZ=Math.floor(pz-RAD), maxZ=Math.floor(pz+RAD), baseY=Math.floor(py);
+  for(let y=baseY; y<=baseY+MIN_CLEAR-1; y++) for(let z=minZ; z<=maxZ; z++) for(let x=minX; x<=maxX; x++) if(world.isSolid(x,y,z)) return false;
+  return true;
+}
+function sweepY(pos,vel,dt){
+  const m=vel.y*dt; if(m===0) return;
+  if(m>0){
+    const target=pos.y+m, yLayer=Math.floor(target+HEIGHT);
+    const minX=Math.floor(pos.x-RAD), maxX=Math.floor(pos.x+RAD), minZ=Math.floor(pos.z-RAD), maxZ=Math.floor(pos.z+RAD);
+    for(let z=minZ; z<=maxZ; z++) for(let x=minX; x<=maxX; x++) if(world.isSolid(x,yLayer,z)){ pos.y=yLayer-HEIGHT-EPS; vel.y=0; return; }
+    pos.y=target;
+  } else {
+    const target=pos.y+m, yLayer=Math.floor(target);
+    const minX=Math.floor(pos.x-RAD), maxX=Math.floor(pos.x+RAD), minZ=Math.floor(pos.z-RAD), maxZ=Math.floor(pos.z+RAD);
+    for(let z=minZ; z<=maxZ; z++) for(let x=minX; x<=maxX; x++) if(world.isSolid(x,yLayer,z)){ pos.y=yLayer+1+EPS; vel.y=0; player.grounded=true; return; }
+    player.grounded=false; pos.y=target;
+  }
+}
+function sweepAxis(pos,vel,dt,axis){
+  const m=vel[axis]*dt; if(m===0) return;
+  if(axis!=='y'){ const nx=axis==='x'?pos.x+m:pos.x, nz=axis==='z'?pos.z+m:pos.z; if(!twoClear(nx,pos.y,nz)){ vel[axis]=0; return; } }
+  pos[axis]+=m;
+  let minX=Math.floor(pos.x-RAD), maxX=Math.floor(pos.x+RAD);
+  let minZ=Math.floor(pos.z-RAD), maxZ=Math.floor(pos.z+RAD);
+  let minY=Math.floor(pos.y),     maxY=Math.ceil(pos.y+HEIGHT)-1;
+  const rng=(a,b,up)=> up? (function*(){for(let i=a;i<=b;i++) yield i;})() : (function*(){for(let i=b;i>=a;i--) yield i;})();
+  if(axis==='x'){
+    const xs=vel.x>0?rng(minX,maxX,1):rng(minX,maxX,0);
+    for(const y of rng(minY,maxY,1)) for(const z of rng(minZ,maxZ,1)) for(const x of xs) if(world.isSolid(x,y,z)){ pos.x=vel.x>0? x-RAD-EPS : x+1+RAD+EPS; vel.x=0; return; }
+  } else {
+    const zs=vel.z>0?rng(minZ,maxZ,1):rng(minZ,maxZ,0);
+    for(const y of rng(minY,maxY,1)) for(const z of zs) for(const x of rng(minX,maxX,1)) if(world.isSolid(x,y,z)){ pos.z=vel.z>0? z-RAD-EPS : z+1+RAD+EPS; vel.z=0; return; }
+  }
+}
+
+/* ===== loop ===== */
+let last=performance.now(), frames=0, acc=0;
+function tick(){
+  const now=performance.now(); let dt=(now-last)/1000; last=now; if(dt>0.05) dt=0.05;
+
+  // movement
+  const f=new THREE.Vector3(-Math.sin(player.yaw),0,-Math.cos(player.yaw));
+  const r=new THREE.Vector3(-f.z,0,f.x);
+  const wr=(keys['KeyD']?1:0)-(keys['KeyA']?1:0), wf=(keys['KeyW']?1:0)-(keys['KeyS']?1:0);
+  const len=Math.hypot(wr,wf)||1, moveSpeed=(keys['ShiftLeft']||keys['ShiftRight'])?8.5:5.0;
+  player.vel.x=(r.x*(wr/len)+f.x*(wf/len))*moveSpeed; player.vel.z=(r.z*(wr/len)+f.z*(wf/len))*moveSpeed;
+
+  // gravity & collisions
+  player.vel.y-=GRAV*dt; if((keys['Space']||keys['KeyZ'])&&player.grounded){player.vel.y=JUMP; player.grounded=false;}
+  sweepY(player.pos,player.vel,dt); sweepAxis(player.pos,player.vel,dt,'x'); sweepAxis(player.pos,player.vel,dt,'z');
+
+  // camera & sun
+  camera.position.set(player.pos.x,player.pos.y+EYE,player.pos.z); camera.rotation.set(player.pitch,player.yaw,0);
+  const t=performance.now()*0.00005; sun.position.set(Math.cos(t)*60,60,Math.sin(t)*60);
+
+  // aim (overlay + interactions)
+  const dir=new THREE.Vector3(); camera.getWorldDirection(dir).normalize();
+  currentAim=ray(camera.position.clone(),dir,REACH);
+
+  const placingActive = placements.length>0;
+  const aiming = currentAim && !placingActive;
+
+  if(aiming){
+    const n = new THREE.Vector3(currentAim.face[0],currentAim.face[1],currentAim.face[2]);
+    faceOverlay.position.set(currentAim.x+0.5 + n.x*0.501, currentAim.y+0.5 + n.y*0.501, currentAim.z+0.5 + n.z*0.501);
+    tmpQ.setFromUnitVectors(Z_AXIS, n);
+    faceOverlay.quaternion.copy(tmpQ);
+  }
+
+  // Face overlay fade in/out (visibly easing)
+  overlayFade.target = aiming ? overlayFade.max : 0;
+  const fadeRate = overlayFade.target>overlayFade.alpha ? overlayFade.speedIn : overlayFade.speedOut;
+  const step = fadeRate*dt;
+  if(Math.abs(overlayFade.target - overlayFade.alpha) <= step) overlayFade.alpha = overlayFade.target;
+  else overlayFade.alpha += Math.sign(overlayFade.target - overlayFade.alpha) * step;
+  // light ease to make the ramp more obvious
+  const easedAlpha = overlayFade.alpha * overlayFade.alpha; // quadratic ease
+  faceOverlay.material.opacity = easedAlpha;
+  faceOverlay.visible = easedAlpha > 0.01;
+
+  // if we were mining but lost a valid aim, stop
+  if(leftDown && !canInteractNow()) { leftDown=false; resetMining(); }
+
+  // mining (hold left) + crack overlay — only when overlay is active
+  if(leftDown && canInteractNow()){
+    const id=world.get(currentAim.x,currentAim.y,currentAim.z);
+    if(id===AIR){ resetMining(); }
+    else{
+      const same = mining.target && mining.target.x===currentAim.x && mining.target.y===currentAim.y && mining.target.z===currentAim.z;
+      if(!same){ mining.target={x:currentAim.x,y:currentAim.y,z:currentAim.z,id}; mining.prog=0; mining.req=HARD[id]??0.5; mining.stage=-1; }
+      mining.prog+=dt;
+      updateCracks();
+      if(mining.prog>=mining.req){
+        world.set(mining.target.x,mining.target.y,mining.target.z,AIR);
+        addToInv(mining.target.id,1);
+        resetMining();
+      }
+    }
+  } else if(crackOverlay.visible){
+    resetMining();
+  }
+
+  // update placement animations (rebuild with ghost AO while active)
+  updatePlacements(dt);
+
+  renderer.render(scene,camera);
+  frames++; acc+=dt; if(acc>0.25){ fpsEl.textContent=(frames/acc).toFixed(0); frames=0; acc=0; }
+  requestAnimationFrame(tick);
+}
+
+/* ===== input boot ===== */
+addEventListener('keydown',e=>{ if(e.code==='Escape') document.exitPointerLock?.(); });
+canvas.addEventListener('wheel',e=>{
+  const d=Math.sign(e.deltaY);
+  if(d){ sel=(sel + (d>0?1:-1) + INV_SIZE)%INV_SIZE; drawHotbar(); }
+},{passive:true});
+
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
